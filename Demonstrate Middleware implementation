@@ -1,0 +1,296 @@
+// app.js
+// Single-file full-stack app: Express backend + frontend served from same file.
+// Usage:
+//   npm install express bcryptjs jsonwebtoken uuid
+//   node app.js
+//
+// Note: Data is stored in memory and is reset when the server restarts.
+// For production use, replace in-memory storage with a database.
+
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { v4: uuidv4 } = require('uuid');
+
+const app = express();
+app.use(express.json());
+
+// ------- CONFIG -------
+const PORT = process.env.PORT || 4000;
+const JWT_SECRET = process.env.JWT_SECRET || 'please-change-this-to-a-strong-secret';
+// ----------------------
+
+// ------- In-memory "DB" -------
+const db = { users: [], todos: [] };
+// user shape: { id, email, passwordHash }
+// todo shape: { id, ownerId, text, done, createdAt }
+// ------------------------------
+
+/** Middleware: requireAuth */
+function requireAuth(req, res, next) {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return res.status(401).json({ error: 'Missing token' });
+  const token = auth.slice(7);
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    const user = db.users.find(u => u.id === payload.id);
+    if (!user) return res.status(401).json({ error: 'Invalid token user' });
+    req.user = { id: user.id, email: user.email };
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
+
+// ------- API: Auth -------
+app.post('/api/auth/register', async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+
+  if (db.users.some(u => u.email === email)) return res.status(400).json({ error: 'User already exists' });
+
+  const hash = await bcrypt.hash(password, 10);
+  const user = { id: uuidv4(), email, passwordHash: hash };
+  db.users.push(user);
+  const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, user: { id: user.id, email: user.email } });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+
+  const user = db.users.find(u => u.email === email);
+  if (!user) return res.status(400).json({ error: 'Invalid credentials' });
+
+  const ok = await bcrypt.compare(password, user.passwordHash);
+  if (!ok) return res.status(400).json({ error: 'Invalid credentials' });
+
+  const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, user: { id: user.id, email: user.email } });
+});
+// -------------------------
+
+// ------- API: Todos (protected) -------
+app.get('/api/todos', requireAuth, (req, res) => {
+  const todos = db.todos.filter(t => t.ownerId === req.user.id);
+  res.json({ todos });
+});
+
+app.post('/api/todos', requireAuth, (req, res) => {
+  const { text } = req.body || {};
+  if (!text) return res.status(400).json({ error: 'text required' });
+  const todo = { id: uuidv4(), ownerId: req.user.id, text, done: false, createdAt: new Date().toISOString() };
+  db.todos.push(todo);
+  res.status(201).json({ todo });
+});
+
+app.put('/api/todos/:id/toggle', requireAuth, (req, res) => {
+  const { id } = req.params;
+  const todo = db.todos.find(t => t.id === id && t.ownerId === req.user.id);
+  if (!todo) return res.status(404).json({ error: 'Todo not found' });
+  todo.done = !todo.done;
+  res.json({ todo });
+});
+
+app.delete('/api/todos/:id', requireAuth, (req, res) => {
+  const { id } = req.params;
+  const idx = db.todos.findIndex(t => t.id === id && t.ownerId === req.user.id);
+  if (idx === -1) return res.status(404).json({ error: 'Todo not found' });
+  db.todos.splice(idx, 1);
+  res.json({ success: true });
+});
+// ----------------------------------------
+
+// Simple health
+app.get('/api/health', (req, res) => res.json({ ok: true }));
+
+// ------- Frontend: single-page app served from root -------
+const INDEX_HTML = `
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Single-file Fullstack Todo</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; max-width:900px; margin:2rem auto; padding:0 1rem; }
+    h1{font-size:1.6rem}
+    .card{border:1px solid #ddd;padding:1rem;border-radius:8px;margin-top:1rem}
+    input, button { padding:8px; margin:6px 0; font-size:1rem; }
+    ul{list-style:none;padding-left:0}
+    li{padding:8px 0;border-bottom:1px dashed #eee}
+    .muted{color:#666;font-size:0.9rem}
+    .small{font-size:0.9rem}
+  </style>
+</head>
+<body>
+  <h1>Single-file Fullstack Todo App</h1>
+  <div id="app"></div>
+
+  <script>
+  (function(){
+    const API_BASE = '';
+
+    function el(tag, props={}, ...children){
+      const e = document.createElement(tag);
+      for (const k in props) {
+        if (k === 'on') { Object.entries(props.on).forEach(([ev,fn]) => e.addEventListener(ev,fn)); continue; }
+        if (k === 'html') { e.innerHTML = props.html; continue; }
+        e[k] = props[k];
+      }
+      children.flat().forEach(c => {
+        if (c === null || c === undefined) return;
+        e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+      });
+      return e;
+    }
+
+    async function api(path, opts={}){
+      const token = localStorage.getItem('token');
+      const headers = opts.headers || {};
+      headers['Content-Type'] = 'application/json';
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      const res = await fetch(API_BASE + path, { ...opts, headers });
+      const text = await res.text();
+      try { return JSON.parse(text); } catch { return text; }
+    }
+
+    function setUser(user){
+      if (user) { localStorage.setItem('user', JSON.stringify(user)); } else { localStorage.removeItem('user'); }
+      render();
+    }
+
+    function getUser(){ const raw = localStorage.getItem('user'); return raw ? JSON.parse(raw) : null; }
+
+    async function logout(){
+      localStorage.removeItem('token');
+      setUser(null);
+    }
+
+    // Components
+    function renderLoginRegister(container){
+      const box = el('div', {className:'card'});
+      const e = el('div');
+
+      // Register form
+      const regEmail = el('input',{placeholder:'Email', type:'email'});
+      const regPass = el('input',{placeholder:'Password', type:'password'});
+      const regBtn = el('button',{on:{click: async ()=>{
+        const email = regEmail.value.trim(), password = regPass.value;
+        if (!email || !password) return alert('email+password required');
+        const res = await api('/api/auth/register', { method:'POST', body: JSON.stringify({ email, password }) });
+        if (res.token){ localStorage.setItem('token', res.token); setUser(res.user); }
+        else alert(res.error || 'Register failed');
+      }}}, 'Register');
+      e.append(el('h2',{}, 'Register'), regEmail, el('br'), regPass, el('br'), regBtn);
+
+      // Login form
+      const logEmail = el('input',{placeholder:'Email', type:'email'});
+      const logPass = el('input',{placeholder:'Password', type:'password'});
+      const logBtn = el('button',{on:{click: async ()=>{
+        const email = logEmail.value.trim(), password = logPass.value;
+        if (!email || !password) return alert('email+password required');
+        const res = await api('/api/auth/login', { method:'POST', body: JSON.stringify({ email, password }) });
+        if (res.token){ localStorage.setItem('token', res.token); setUser(res.user); }
+        else alert(res.error || 'Login failed');
+      }}}, 'Login');
+      e.append(el('hr'), el('h2',{}, 'Login'), logEmail, el('br'), logPass, el('br'), logBtn);
+
+      box.append(e);
+      container.append(box);
+    }
+
+    async function renderTodos(container){
+      const box = el('div', {className:'card'});
+      const header = el('div', {style:'display:flex;justify-content:space-between;align-items:center'});
+      header.append(el('div', {}, 'Signed in as ', el('strong',{}, getUser().email)));
+      header.append(el('button',{on:{click:logout}}, 'Logout'));
+      box.append(header);
+
+      const form = el('form', {on:{submit: async (ev) => {
+        ev.preventDefault();
+        const txt = input.value.trim();
+        if (!txt) return;
+        const res = await api('/api/todos', { method:'POST', body: JSON.stringify({ text: txt }) });
+        if (res.todo){ input.value=''; await loadTodos(); }
+        else alert(res.error || 'Add failed');
+      }}});
+      const input = el('input',{placeholder:'New todo', style:'width:70%;'});
+      const addBtn = el('button', {type:'submit'}, 'Add');
+      form.append(input, addBtn);
+      box.append(form);
+
+      const list = el('ul');
+      box.append(list);
+
+      async function loadTodos(){
+        list.innerHTML = '';
+        const res = await api('/api/todos', { method:'GET' });
+        if (res.todos){
+          res.todos.sort((a,b)=> new Date(b.createdAt) - new Date(a.createdAt));
+          res.todos.forEach(t => {
+            const li = el('li');
+            const chk = el('input',{type:'checkbox', checked: t.done, on:{change: async ()=> {
+              const r = await api('/api/todos/' + t.id + '/toggle', { method: 'PUT' });
+              if (r.todo) loadTodos(); else alert(r.error || 'Toggle failed');
+            }}});
+            const txt = el('span',{style: t.done ? 'text-decoration:line-through;margin-left:8px' : 'margin-left:8px'}, t.text);
+            const del = el('button',{on:{click: async ()=> {
+              if (!confirm('Delete todo?')) return;
+              const r = await api('/api/todos/' + t.id, { method: 'DELETE' });
+              if (r.success) loadTodos(); else alert(r.error || 'Delete failed');
+            }}, style:'margin-left:10px'}, 'Delete');
+            const meta = el('div',{className:'muted small'}, 'Created: ' + new Date(t.createdAt).toLocaleString());
+            li.append(chk, txt, del, meta);
+            list.append(li);
+          });
+        } else {
+          alert(res.error || 'Failed to load todos');
+        }
+      }
+
+      await loadTodos();
+      container.append(box);
+    }
+
+    // Render root
+    async function render(){
+      const root = document.getElementById('app');
+      root.innerHTML = '';
+      const user = getUser();
+      if (!user) {
+        renderLoginRegister(root);
+      } else {
+        await renderTodos(root);
+      }
+    }
+
+    // On load, if token exists but user not saved, fetch nothing — we keep user in storage on login/register
+    render();
+  })();
+  </script>
+</body>
+</html>
+`;
+
+// Serve index
+app.get('/', (req, res) => res.type('html').send(INDEX_HTML));
+
+// Fallback for static assets (none) and for API not matched
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found' });
+  next();
+});
+
+// Error handler
+app.use((err, req, res, next) => {
+  console.error('Server error', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+app.listen(PORT, () => {
+  console.log(\`Server running: http://localhost:\${PORT}\`);
+  console.log('Note: data is stored in memory and will reset when the server restarts.');
+  console.log('JWT_SECRET (current):', JWT_SECRET === 'please-change-this-to-a-strong-secret' ? 'default (change in env)' : 'OK (from env)');
+});
